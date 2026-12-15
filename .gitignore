@@ -1,4 +1,6 @@
 .exact/
+.exact3/
+.exact-build-*.json
 dist/
 build/
 node_modules/

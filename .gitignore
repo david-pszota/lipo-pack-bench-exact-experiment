@@ -1,0 +1,11 @@
+.exact/
+dist/
+build/
+node_modules/
+target/
+.DS_Store
+packbench-tui
+packbench-tui-*
+*.apk
+*.dmg
+*.ipa

@@ -1,0 +1,41 @@
+{
+  "name": "PackBench 3S",
+  "short_name": "PackBench",
+  "id": "com.davidpszota.packbench3s",
+  "start_url": "/",
+  "display": "standalone",
+  "theme_color": "#13161b",
+  "background_color": "#13161b",
+  "app": {
+    "id": "com.davidpszota.packbench3s",
+    "name": "PackBench 3S"
+  },
+  "web_settings": {
+    "namespace": "packbench3s",
+    "version": 1,
+    "slots": {
+      "packRecords": {},
+      "selectedId": {},
+      "cellCount": {},
+      "c1Mv": {},
+      "c2Mv": {},
+      "c3Mv": {},
+      "capacityMah": {},
+      "cRating": {},
+      "irMohm": {},
+      "chargerMa": {},
+      "aegDrawAmps": {}
+    }
+  },
+  "host": {
+    "macos": {
+      "minimumOS": "14.0",
+      "window": {
+        "width": 1040,
+        "height": 760,
+        "minWidth": 380,
+        "minHeight": 540
+      }
+    }
+  }
+}

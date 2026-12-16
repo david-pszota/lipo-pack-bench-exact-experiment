@@ -1,0 +1,62 @@
+test "Cold launch renders 3S storage baseline cleanly on mobile and desktop viewports":
+  size 390x844
+  at "/"
+  expect tree has "screen-bench"
+  expect tree has "cell-3-card"
+  expect text "pack-total-volts" == "11.40V"
+  expect text "pack-soc-delta" == "38% SoC · Δ6 mV"
+  expect text "header-balance-badge" == "MATCHED"
+  expect text "storage-action" == "AT STORAGE READY"
+  expect text "storage-minutes" == "0 min"
+  resize 1040x760
+  expect text "active-pack-subtitle" == "Turnigy Nano-Tech Stick · 3S 1200 mAh 25C · Deans-T · 14 cycles"
+
+test "Presets, 2S toggle, and cell nudge update OCV, storage timer, and imbalance alerts":
+  at "/"
+  tap "preset-full"
+  expect text "pack-total-volts" == "12.59V"
+  expect text "storage-action" == "STORAGE DISCHARGE"
+  expect state storageMinutes >= 20
+  tap "cells-2s"
+  expect tree missing "cell-3-card"
+  expect text "pack-total-volts" == "8.39V"
+  tap "cells-3s"
+  tap "preset-drift"
+  expect text "header-balance-badge" == "CRITICAL DRIFT"
+  expect state deltaMv == 58
+  tap "c1-plus"
+  expect state c1Mv == 3830
+
+test "AEG MOSFET load simulator flags LVC cutoff risk on depleted packs under 46A DSG load":
+  at "/load"
+  expect tree has "screen-load"
+  expect text "mosfet-badge" == "AEG CLEAR"
+  tap "tab-bench"
+  tap "preset-postgame"
+  tap "tab-load"
+  tap "aeg-dsg"
+  expect state aegDrawAmps == 46
+  expect text "mosfet-badge" == "MOSFET LVC TRIP"
+
+test "Pack fleet registration, cycle logging, and bench readings update and filter":
+  at "/fleet"
+  expect tree has "screen-fleet"
+  type "new-pack-name" "Specna Stick #5"
+  tap "new-conn-XT30"
+  tap "new-mah-1450"
+  tap "new-c-30"
+  tap "add-pack-submit"
+  expect text "active-pack-subtitle" == "Specna Stick #5 · 3S 1450 mAh 30C · XT30 · 0 cycles"
+  tap "tab-bench"
+  tap "c1-plus"
+  tap "c1-plus"
+  tap "save-reading-btn"
+  tap "log-cycle-btn"
+  expect text "active-pack-subtitle" == "Specna Stick #5 · 3S 1450 mAh 30C · XT30 · 1 cycle"
+  expect state c1Mv == 3820
+  expect state capacityMah == 1450
+  expect state cRating == 30
+  tap "tab-fleet"
+  type "fleet-search" "XT30"
+  expect tree has "load-pack-p2"
+  expect tree missing "load-pack-p1"

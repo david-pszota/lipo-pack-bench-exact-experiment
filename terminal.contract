@@ -1,0 +1,131 @@
+// PackBench 3S — Terminal UI (`Profile::Terminal`)
+// Build standalone binary: exact tui build terminal.contract tui.ts -o ./packbench-tui
+// Run live hot-reload dev: exact tui dev terminal.contract tui.ts
+
+type CellLine = {
+  id: string,
+  label: string,
+  bar: string,
+  volts: string,
+  zone: string,
+  toneColor: string,
+}
+
+type FleetLine = {
+  id: string,
+  marker: string,
+  title: string,
+  metrics: string,
+  badge: string,
+  badgeColor: string,
+}
+
+type TuiSnapshot = {
+  packTitle: string,
+  specSubtitle: string,
+  totalVolts: string,
+  socAndDelta: string,
+  balanceBadge: string,
+  balanceColor: string,
+  balanceAdvice: string,
+  storageAction: string,
+  storageEta: string,
+  storageDetail: string,
+  aegHeadline: string,
+  aegVerdict: string,
+  aegColor: string,
+  exportLine: string,
+  storePath: string,
+  statusMsg: string,
+  hotTag: string,
+  cells: CellLine[],
+  fleet: FleetLine[],
+}
+
+type CmdAck = {
+  ok: bool,
+}
+
+component App:
+  resource snap = getSnapshot() as shape TuiSnapshot
+  mutation runCmd as shape CmdAck
+  state cmdInput = ""
+
+  action updateCmd(v: string):
+    cmdInput = v
+
+  action handleKey(k: string):
+    if k == "Enter":
+      if cmdInput != "":
+        send runCmd = executeCommand(cmdInput)
+        cmdInput = ""
+    elif k == "Escape":
+      cmdInput = ""
+
+  view:
+    column width="100%" height="100%" background-color="#0d1117" color="#e6edf3" padding="0 1ch":
+      // Header Bar
+      row justify-content="space-between" background-color="#161b22" padding="0 1ch" border="1px solid #30363d":
+        row gap="2ch":
+          text "PACKBENCH 3S // LIPO BENCH" font-weight=700 color="#58a6ff" testId="tui-title"
+          text snap.packTitle font-weight=700 color="#f0f6fc" testId="tui-pack-title"
+          text `[${snap.balanceBadge}]` font-weight=700 color=snap.balanceColor testId="tui-balance-badge"
+        row gap="2ch":
+          text snap.totalVolts font-weight=700 color="#7ee787" testId="tui-total-volts"
+          text snap.socAndDelta color="#8b949e"
+          text snap.hotTag color="#6e7681"
+
+      row justify-content="space-between" padding="0 1ch":
+        text snap.specSubtitle color="#8b949e"
+        text `store: ${snap.storePath}` color="#6e7681"
+
+      // Main Two-Column Workbench
+      row width="100%" flex=1 gap="1ch":
+        // Left Column: Cell Checker + Storage + AEG Load Sag
+        column flex=3 border="1px solid #30363d" background-color="#11161d" padding="0 1ch":
+          text "PER-CELL CHECKER READINGS" font-weight=700 color="#79c0ff"
+          for cell in snap.cells key=cell.id:
+            row justify-content="space-between" width="100%":
+              row gap="1ch":
+                text cell.label font-weight=700 color="#e6edf3"
+                text cell.bar color=cell.toneColor
+                text cell.volts font-weight=700 color="#f0f6fc"
+              text cell.zone color=cell.toneColor
+
+          text snap.balanceAdvice color=snap.balanceColor
+
+          row justify-content="space-between" background-color="#161b22" padding="0 1ch":
+            text `3.80V/c STORAGE: ${snap.storageAction}` font-weight=700 color="#58a6ff"
+            text snap.storageEta font-weight=700 color="#f0f6fc" testId="tui-storage-eta"
+          text snap.storageDetail color="#8b949e"
+
+          row justify-content="space-between" background-color="#161b22" padding="0 1ch":
+            text snap.aegHeadline color="#e6edf3"
+            text `[${snap.aegVerdict}]` font-weight=700 color=snap.aegColor testId="tui-aeg-verdict"
+
+          text snap.exportLine color="#6e7681"
+
+        // Right Column: Persisted Airsoft Pack Fleet
+        column flex=2 border="1px solid #30363d" background-color="#11161d" padding="0 1ch":
+          text "PERSISTED PACK FLEET" font-weight=700 color="#79c0ff"
+          for p in snap.fleet key=p.id:
+            column width="100%":
+              row justify-content="space-between" width="100%":
+                text `${p.marker} ${p.title}` font-weight=700 color="#f0f6fc"
+                text p.badge font-weight=700 color=p.badgeColor
+              text `  ${p.metrics}` color="#8b949e"
+
+      // Interactive Command Bar
+      column width="100%" border="1px solid #30363d" background-color="#161b22" padding="0 1ch":
+        row gap="1ch" width="100%":
+          text "bench>" font-weight=700 color="#58a6ff"
+          input id="cmd"
+            value=cmdInput
+            input=updateCmd
+            keydown=handleKey
+            flex=1
+            aria-label="Bench command"
+            testId="tui-cmd"
+        row justify-content="space-between" width="100%":
+          text snap.statusMsg color="#7ee787" testId="tui-status"
+          text "Cmds: v 3.81 3.80 3.80 | storage | full | postgame | drift | aeg <A> | ir <mOhm> | next | save | cycle | add <name> | quit" color="#8b949e"

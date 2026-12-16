@@ -1,0 +1,855 @@
+routes nav:
+  tab bench "/"
+  tab load "/load"
+  tab fleet "/fleet"
+
+type PackRow = {
+  id: string,
+  name: string,
+  cells: number,
+  mah: number,
+  cRating: number,
+  connector: string,
+  c1Mv: number,
+  c2Mv: number,
+  c3Mv: number,
+  irMohm: number,
+  cycles: number,
+}
+
+type BenchCard = {
+  summaryLine: string,
+  chemistryNote: string,
+  exportLine: string,
+}
+
+fn clampNum(n: number, lo: number, hi: number) -> number:
+  max(lo, min(hi, n))
+
+fn numOr(raw: string, fallback: number) -> number:
+  match parseNumber(raw.trim()) { case some(v) => v, case none => fallback }
+
+fn partAt(parts: string[], idx: number, fallback: string) -> string:
+  match parts.at(idx) { case some(v) => v.trim() == "" ? fallback : v.trim(), case none => fallback }
+
+fn decodePack(raw: string, idx: number) -> PackRow:
+  let parts = raw.slice(0, 200).split("|")
+  let cellsRaw = round(numOr(partAt(parts, 2, "3"), 3))
+  PackRow(
+    id=partAt(parts, 0, `p${idx + 1}`),
+    name=partAt(parts, 1, `Airsoft Pack ${idx + 1}`),
+    cells=(cellsRaw == 2 ? 2 : 3),
+    mah=clampNum(round(numOr(partAt(parts, 3, "1200"), 1200)), 300, 6000),
+    cRating=clampNum(round(numOr(partAt(parts, 4, "25"), 25)), 10, 100),
+    connector=partAt(parts, 5, "Deans-T"),
+    c1Mv=clampNum(round(numOr(partAt(parts, 6, "3800"), 3800)), 2700, 4300),
+    c2Mv=clampNum(round(numOr(partAt(parts, 7, "3800"), 3800)), 2700, 4300),
+    c3Mv=clampNum(round(numOr(partAt(parts, 8, "3800"), 3800)), 2700, 4300),
+    irMohm=clampNum(round(numOr(partAt(parts, 9, "14"), 14)), 2, 80),
+    cycles=max(0, round(numOr(partAt(parts, 10, "0"), 0)))
+  )
+
+fn encodePack(p: PackRow) -> string:
+  let safeName = p.name.replaceAll("|", "/").trim()
+  let cleanName = safeName == "" ? "Airsoft LiPo" : safeName
+  let safeConn = p.connector.replaceAll("|", "/").trim()
+  let cleanConn = safeConn == "" ? "Deans-T" : safeConn
+  `${p.id}|${cleanName}|${p.cells == 2 ? 2 : 3}|${p.mah}|${p.cRating}|${cleanConn}|${p.c1Mv}|${p.c2Mv}|${p.c3Mv}|${p.irMohm}|${p.cycles}`
+
+// Piecewise resting LiPo open-circuit voltage (mV) -> State of Charge (%)
+fn lerpSoc(mv: number, loMv: number, hiMv: number, loSoc: number, hiSoc: number) -> number:
+  round(loSoc + ((mv - loMv) / (hiMv - loMv)) * (hiSoc - loSoc))
+
+fn cellSocPct(mv: number) -> number:
+  (mv >= 4200 ? 100 :
+  mv >= 4150 ? lerpSoc(mv, 4150, 4200, 95, 100) :
+  mv >= 4110 ? lerpSoc(mv, 4110, 4150, 90, 95) :
+  mv >= 4080 ? lerpSoc(mv, 4080, 4110, 85, 90) :
+  mv >= 4020 ? lerpSoc(mv, 4020, 4080, 80, 85) :
+  mv >= 3980 ? lerpSoc(mv, 3980, 4020, 75, 80) :
+  mv >= 3950 ? lerpSoc(mv, 3950, 3980, 70, 75) :
+  mv >= 3910 ? lerpSoc(mv, 3910, 3950, 65, 70) :
+  mv >= 3870 ? lerpSoc(mv, 3870, 3910, 60, 65) :
+  mv >= 3850 ? lerpSoc(mv, 3850, 3870, 55, 60) :
+  mv >= 3820 ? lerpSoc(mv, 3820, 3850, 45, 55) :
+  mv >= 3800 ? lerpSoc(mv, 3800, 3820, 38, 45) :
+  mv >= 3770 ? lerpSoc(mv, 3770, 3800, 30, 38) :
+  mv >= 3750 ? lerpSoc(mv, 3750, 3770, 24, 30) :
+  mv >= 3730 ? lerpSoc(mv, 3730, 3750, 18, 24) :
+  mv >= 3710 ? lerpSoc(mv, 3710, 3730, 14, 18) :
+  mv >= 3690 ? lerpSoc(mv, 3690, 3710, 10, 14) :
+  mv >= 3610 ? lerpSoc(mv, 3610, 3690, 5, 10) :
+  mv > 3300 ? lerpSoc(mv, 3300, 3610, 0, 5) : 0)
+
+fn fmtVolts2(mv: number) -> string:
+  `${(mv / 1000).toFixed(2)}V`
+
+fn fmtVolts3(mv: number) -> string:
+  `${(mv / 1000).toFixed(3)}V`
+
+fn cellBarRatio(mv: number) -> string:
+  `${clampNum((mv - 3200) / 1000, 0.04, 1)}`
+
+fn cellZoneLabel(mv: number) -> string:
+  (mv < 3000 ? "CRITICAL LOW" :
+  mv > 4220 ? "OVERCHARGE" :
+  (mv >= 3780 && mv <= 3850) ? "Storage Zone" :
+  mv >= 4150 ? "Full Charge" :
+  mv < 3550 ? "Depleted" : "Field Nominal")
+
+fn packSumMv(p: PackRow) -> number:
+  p.cells == 2 ? (p.c1Mv + p.c2Mv) : (p.c1Mv + p.c2Mv + p.c3Mv)
+
+fn packMinMv(p: PackRow) -> number:
+  p.cells == 2 ? min(p.c1Mv, p.c2Mv) : min(p.c1Mv, min(p.c2Mv, p.c3Mv))
+
+fn packMaxMv(p: PackRow) -> number:
+  p.cells == 2 ? max(p.c1Mv, p.c2Mv) : max(p.c1Mv, max(p.c2Mv, p.c3Mv))
+
+fn packDeltaMv(p: PackRow) -> number:
+  packMaxMv(p) - packMinMv(p)
+
+fn packAvgSoc(p: PackRow) -> number:
+  p.cells == 2 ? round((cellSocPct(p.c1Mv) + cellSocPct(p.c2Mv)) / 2) : round((cellSocPct(p.c1Mv) + cellSocPct(p.c2Mv) + cellSocPct(p.c3Mv)) / 3)
+
+fn packBadgeText(p: PackRow) -> string:
+  let d = packDeltaMv(p)
+  let avgMv = round(packSumMv(p) / p.cells)
+  ((packMinMv(p) < 3000 || packMaxMv(p) > 4220 || d > 45) ? `DRIFT ${d}mV` :
+  d > 25 ? `BAL ${d}mV` :
+  avgMv > 3850 ? `FULL ${packAvgSoc(p)}%` :
+  avgMv < 3780 ? `LOW ${packAvgSoc(p)}%` : "STORAGE OK")
+
+fn packBadgeBg(p: PackRow) -> string:
+  let d = packDeltaMv(p)
+  let avgMv = round(packSumMv(p) / p.cells)
+  ((packMinMv(p) < 3000 || packMaxMv(p) > 4220 || d > 45) ? "light-dark(#FEE2E2, #3B181C)" :
+  (d > 25 || avgMv < 3780) ? "light-dark(#FEF3C7, #382812)" :
+  avgMv > 3850 ? "light-dark(#DBEAFE, #172A46)" : "light-dark(#DCFCE7, #143322)")
+
+fn packBadgeFg(p: PackRow) -> string:
+  let d = packDeltaMv(p)
+  let avgMv = round(packSumMv(p) / p.cells)
+  ((packMinMv(p) < 3000 || packMaxMv(p) > 4220 || d > 45) ? "light-dark(#B91C1C, #FCA5A5)" :
+  (d > 25 || avgMv < 3780) ? "light-dark(#B45309, #FCD34D)" :
+  avgMv > 3850 ? "light-dark(#1D4ED8, #93C5FD)" : "light-dark(#15803D, #86EFAC)")
+
+component PackBench:
+  state packRecords: string[] = [
+    "p1|Turnigy Nano-Tech Stick|3|1200|25|Deans-T|3804|3798|3801|13|14",
+    "p2|Gens Ace 30C Buffer|3|1450|30|XT30|4192|4186|4190|10|8",
+    "p3|Matrix High-ROF Brick|3|1000|20|Deans-T|3685|3728|3642|24|31",
+    "p4|Nuprol Backup Split|2|1500|20|Mini-Tamiya|3812|3806|3800|16|19",
+  ] persist
+  state selectedId = "p1" persist
+  state cellCount = 3 persist
+  state c1Mv = 3804 persist
+  state c2Mv = 3798 persist
+  state c3Mv = 3801 persist
+  state capacityMah = 1200 persist
+  state cRating = 25 persist
+  state irMohm = 13 persist
+  state chargerMa = 1200 persist
+  state aegDrawAmps = 28 persist
+
+  state fleetQuery = ""
+  state newPackName = ""
+  state newPackCells = 3
+  state newPackMah = 1200
+  state newPackCRating = 25
+  state newPackConnector = "Deans-T"
+  state statusNote = "Ready — 3.80V/cell storage target active"
+
+  derive activeTab = top(nav).name
+  derive allPacks = packRecords.slice(0, 64).map((raw, idx) => decodePack(raw, idx))
+  derive visiblePacks = fleetQuery.trim() == "" ? allPacks : allPacks.filter(p => p.name.toLowerCase().includes(fleetQuery.trim().toLowerCase()) || p.connector.toLowerCase().includes(fleetQuery.trim().toLowerCase()) || `${p.cells}s`.includes(fleetQuery.trim().toLowerCase()))
+  derive fallbackPack = PackRow(id="p1", name="Turnigy Nano-Tech Stick", cells=3, mah=1200, cRating=25, connector="Deans-T", c1Mv=3804, c2Mv=3798, c3Mv=3801, irMohm=13, cycles=14)
+  derive selectedPack = match first(allPacks.filter(p => p.id == selectedId)) { case some(found) => found, case none => match first(allPacks) { case some(firstItem) => firstItem, case none => fallbackPack } }
+  derive storageReadyTotal = allPacks.filter(p => packBadgeText(p) == "STORAGE OK").length
+  derive attentionTotal = allPacks.filter(p => packDeltaMv(p) > 25 || round(packSumMv(p) / p.cells) < 3780).length
+
+  // Real-time synchronous LiPo electrical derivations (0 ms latency across all hosts)
+  derive totalMv = cellCount == 2 ? (c1Mv + c2Mv) : (c1Mv + c2Mv + c3Mv)
+  derive minCellMv = cellCount == 2 ? min(c1Mv, c2Mv) : min(c1Mv, min(c2Mv, c3Mv))
+  derive maxCellMv = cellCount == 2 ? max(c1Mv, c2Mv) : max(c1Mv, max(c2Mv, c3Mv))
+  derive avgCellMv = round(totalMv / cellCount)
+  derive deltaMv = maxCellMv - minCellMv
+  derive c1Soc = cellSocPct(c1Mv)
+  derive c2Soc = cellSocPct(c2Mv)
+  derive c3Soc = cellSocPct(c3Mv)
+  derive avgSoc = cellCount == 2 ? round((c1Soc + c2Soc) / 2) : round((c1Soc + c2Soc + c3Soc) / 3)
+  derive minSoc = cellSocPct(minCellMv)
+  derive packSoc = minCellMv < 3500 ? minSoc : avgSoc
+  derive socRatio = `${clampNum(packSoc / 100, 0, 1)}`
+
+  derive balanceBadge = (minCellMv < 3000 || maxCellMv > 4220) ? "UNSAFE CELL" : deltaMv > 45 ? "CRITICAL DRIFT" : deltaMv > 25 ? "BALANCE NEEDED" : deltaMv > 12 ? "BALANCED" : "MATCHED"
+  derive balanceBg = (minCellMv < 3000 || maxCellMv > 4220 || deltaMv > 45) ? "light-dark(#FEE2E2, #3B181C)" : deltaMv > 25 ? "light-dark(#FEF3C7, #382812)" : "light-dark(#DCFCE7, #143322)"
+  derive balanceFg = (minCellMv < 3000 || maxCellMv > 4220 || deltaMv > 45) ? "light-dark(#B91C1C, #FCA5A5)" : deltaMv > 25 ? "light-dark(#B45309, #FCD34D)" : "light-dark(#15803D, #86EFAC)"
+  derive balanceAdvice = minCellMv < 3000 ? "Cell below 3.00V safe floor — quarantine in LiPo bag and inspect for swelling." : maxCellMv > 4220 ? "Cell exceeds 4.22V ceiling — discharge on a verified balance charger immediately." : deltaMv > 45 ? `Spread is ${deltaMv} mV (>45 mV). Weakest cell risks reverse-load damage; balance at 0.5C.` : deltaMv > 25 ? `Spread is ${deltaMv} mV. Balance-charge at <=1C before skirmish day.` : `Tight ${deltaMv} mV spread across ${cellCount}S cells. Ready for field or storage.`
+
+  // Storage calculator (3.80V / cell = 38% resting SoC)
+  derive storageTargetMv = cellCount * 3800
+  derive socGapToStorage = avgSoc > 38 ? (avgSoc - 38) : (38 - avgSoc)
+  derive storageDeltaMah = round((socGapToStorage / 100) * capacityMah)
+  derive dischargeCapMa = min(chargerMa, 600)
+  derive storageAction = avgCellMv < 3780 ? "STORAGE CHARGE" : avgCellMv > 3850 ? "STORAGE DISCHARGE" : "AT STORAGE READY"
+  derive storageMinutes = avgCellMv < 3780 ? max(4, round((storageDeltaMah / chargerMa) * 60 + 5)) : avgCellMv > 3850 ? max(5, round((storageDeltaMah / dischargeCapMa) * 60 + 6)) : 0
+  derive oneCAmps = (capacityMah / 1000).toFixed(2)
+  derive totalWh = ((cellCount * 3.7) * (capacityMah / 1000)).toFixed(1)
+  derive storedWh = ((cellCount * 3.7) * (capacityMah / 1000) * (packSoc / 100)).toFixed(1)
+
+  // AEG Motor & MOSFET Voltage-Sag derivations
+  derive contLimitAmps = (capacityMah / 1000) * cRating
+  derive burstLimitAmps = round(contLimitAmps * 1.8)
+  derive headroomPct = round(((contLimitAmps - aegDrawAmps) / max(1, contLimitAmps)) * 100)
+  derive sagDropMv = round(aegDrawAmps * cellCount * irMohm)
+  derive loadedPackMv = max(0, totalMv - sagDropMv)
+  derive loadedWeakCellMv = max(0, minCellMv - round(aegDrawAmps * irMohm))
+  derive usableMah = max(0, ((packSoc - 20) / 100) * capacityMah)
+  derive estSemiShots = max(0, round(usableMah / (1 + aegDrawAmps * 0.018)))
+  derive mosfetBadge = loadedWeakCellMv < 3200 ? "MOSFET LVC TRIP" : aegDrawAmps > contLimitAmps ? "OVER C-RATING" : loadedWeakCellMv < 3400 ? "SAG WARNING" : "AEG CLEAR"
+  derive mosfetBg = loadedWeakCellMv < 3200 ? "light-dark(#FEE2E2, #3B181C)" : (aegDrawAmps > contLimitAmps || loadedWeakCellMv < 3400) ? "light-dark(#FEF3C7, #382812)" : "light-dark(#DCFCE7, #143322)"
+  derive mosfetFg = loadedWeakCellMv < 3200 ? "light-dark(#B91C1C, #FCA5A5)" : (aegDrawAmps > contLimitAmps || loadedWeakCellMv < 3400) ? "light-dark(#B45309, #FCD34D)" : "light-dark(#15803D, #86EFAC)"
+  derive mosfetAdvice = loadedWeakCellMv < 3200 ? "Weakest cell dips below 3.20V under motor inrush — recharge or step up to a lower-IR 30C+ pack." : aegDrawAmps > contLimitAmps ? `${aegDrawAmps}A draw exceeds ${contLimitAmps.toFixed(1)}A continuous C-rating — limit sustained bursts or upgrade to a higher-C pack.` : loadedWeakCellMv < 3400 ? "Loaded cell approaches the 3.20V MOSFET cutoff margin — expect sluggish semi cycle response near end of game." : "Inrush voltage and continuous C-rating clear MOSFET cutoffs cleanly with healthy cycle margin."
+
+  // Shared TypeScript telemetry export card (compiled via ESM on Web & ibex3 on macOS/Android/iOS)
+  resource benchCard = buildBenchCard(selectedPack.name, cellCount, c1Mv, c2Mv, c3Mv, capacityMah, cRating, irMohm, chargerMa, aegDrawAmps) as shape BenchCard else empty()
+  derive exportLineText = benchCard.exportLine == "" ? `[PackBench] ${selectedPack.name} (${cellCount}S ${capacityMah}mAh ${cRating}C) | ${fmtVolts2(totalMv)} | Δ${deltaMv}mV | ${storageAction}` : benchCard.exportLine
+  derive chemistryNoteText = benchCard.chemistryNote == "" ? `1C=${oneCAmps}A · Cont=${contLimitAmps.toFixed(1)}A · Energy=${storedWh}/${totalWh} Wh` : benchCard.chemistryNote
+
+  action switchTab(name: string):
+    nav = select(nav, name)
+
+  action followUrl(url: string):
+    nav = go(nav, url)
+
+  action setCells(n: number):
+    cellCount = n == 2 ? 2 : 3
+    statusNote = `Switched bench topology to ${n == 2 ? "2S (7.4V)" : "3S (11.1V)"}`
+
+  action nudgeCell(idx: number, delta: number):
+    if idx == 1:
+      c1Mv = clampNum(c1Mv + delta, 2800, 4250)
+    elif idx == 2:
+      c2Mv = clampNum(c2Mv + delta, 2800, 4250)
+    else:
+      c3Mv = clampNum(c3Mv + delta, 2800, 4250)
+
+  action applyPreset(preset: string):
+    if preset == "storage":
+      c1Mv = 3802
+      c2Mv = 3800
+      c3Mv = 3798
+      statusNote = "Loaded 3.80V/cell storage resting preset (11.40V)"
+    elif preset == "full":
+      c1Mv = 4198
+      c2Mv = 4194
+      c3Mv = 4196
+      statusNote = "Loaded 4.20V/cell fresh off-charger preset (12.59V)"
+    elif preset == "postgame":
+      c1Mv = 3665
+      c2Mv = 3652
+      c3Mv = 3658
+      statusNote = "Loaded post-skirmish depleted preset (~11% SoC)"
+    else:
+      c1Mv = 3820
+      c2Mv = 3762
+      c3Mv = 3814
+      statusNote = "Simulated 58 mV weak-cell imbalance on Cell 2"
+
+  action setBuildPreset(kind: string):
+    if kind == "ssg":
+      aegDrawAmps = 22
+      statusNote = "AEG profile: Stock 18:1 SSG (~22A semi peak)"
+    elif kind == "ht":
+      aegDrawAmps = 32
+      statusNote = "AEG profile: High-Torque 13:1 + MOSFET (~32A)"
+    else:
+      aegDrawAmps = 46
+      statusNote = "AEG profile: DSG / Brushless high-stress (~46A)"
+
+  action selectPack(id: string):
+    match first(allPacks.filter(p => p.id == id)):
+      some(p):
+        selectedId = p.id
+        cellCount = p.cells
+        capacityMah = p.mah
+        cRating = p.cRating
+        c1Mv = p.c1Mv
+        c2Mv = p.c2Mv
+        c3Mv = p.c3Mv
+        irMohm = p.irMohm
+        chargerMa = clampNum(p.mah, 300, 3000)
+        statusNote = `Loaded ${p.name} (${p.cells}S ${p.mah} mAh)`
+        nav = select(nav, "bench")
+      none:
+        statusNote = "Pack not found"
+
+  action saveToSelectedPack:
+    let targetId = selectedPack.id
+    let targetName = selectedPack.name
+    let next = allPacks.map(p => p.id == targetId ? encodePack(p with { cells: cellCount, mah: capacityMah, cRating: cRating, c1Mv: c1Mv, c2Mv: c2Mv, c3Mv: c3Mv, irMohm: irMohm }) : encodePack(p))
+    packRecords = next
+    statusNote = `Saved ${fmtVolts2(totalMv)} (Δ${deltaMv}mV) to ${targetName}`
+
+  action logCycleOnSelected:
+    let targetId = selectedPack.id
+    let targetName = selectedPack.name
+    let bumpedCycles = selectedPack.cycles + 1
+    let next = allPacks.map(p => p.id == targetId ? encodePack(p with { cells: cellCount, mah: capacityMah, cRating: cRating, c1Mv: c1Mv, c2Mv: c2Mv, c3Mv: c3Mv, irMohm: irMohm, cycles: bumpedCycles }) : encodePack(p))
+    packRecords = next
+    statusNote = `Logged cycle #${bumpedCycles} on ${targetName}`
+
+  action setFleetQuery(q: string):
+    fleetQuery = q
+
+  action setNewPackName(v: string):
+    newPackName = v
+
+  action setNewPackCells(n: number):
+    newPackCells = n
+
+  action setNewPackMah(mah: number):
+    newPackMah = mah
+
+  action setNewPackCRating(c: number):
+    newPackCRating = c
+
+  action setNewPackConnector(conn: string):
+    newPackConnector = conn
+
+  action addPackToFleet:
+    let newId = `p${allPacks.length + 1}_${c1Mv}`
+    let label = newPackName.trim() == "" ? `Airsoft ${newPackCells}S ${newPackMah}mAh` : newPackName.trim()
+    let created = PackRow(
+      id=newId,
+      name=label,
+      cells=newPackCells,
+      mah=newPackMah,
+      cRating=newPackCRating,
+      connector=newPackConnector,
+      c1Mv=3800,
+      c2Mv=3800,
+      c3Mv=3800,
+      irMohm=14,
+      cycles=0
+    )
+    packRecords = packRecords.slice(0, 63).concat([encodePack(created)])
+    selectedId = newId
+    cellCount = newPackCells
+    capacityMah = newPackMah
+    cRating = newPackCRating
+    c1Mv = 3800
+    c2Mv = 3800
+    c3Mv = 3800
+    irMohm = 14
+    newPackName = ""
+    statusNote = `Added ${label} at 3.80V storage baseline`
+
+  action removePack(id: string):
+    if allPacks.length > 1:
+      let remaining = allPacks.filter(p => p.id != id)
+      packRecords = remaining.map(p => encodePack(p))
+      match first(remaining):
+        some(firstRem):
+          if selectedId == id:
+            selectedId = firstRem.id
+            cellCount = firstRem.cells
+            capacityMah = firstRem.mah
+            cRating = firstRem.cRating
+            c1Mv = firstRem.c1Mv
+            c2Mv = firstRem.c2Mv
+            c3Mv = firstRem.c3Mv
+            irMohm = firstRem.irMohm
+        none:
+          statusNote = "Kept last pack"
+      statusNote = "Removed pack from fleet logbook"
+
+  view:
+    main(
+      navigationKey=`${top(nav).id}`,
+      navigate=followUrl,
+      width="100%", height="100%",
+      background-color="light-dark(#F4F3EE, #111418)",
+      color="light-dark(#17191C, #EDF0F5)",
+      testId="packbench-root"
+    ):
+      scroll(width="100%", height="100%", color="light-dark(#17191C, #EDF0F5)"):
+        column(
+          width="100%", max-width="62rem", margin="0px auto",
+          padding="16px", gap=14, box-sizing="border-box"
+        ):
+          // ── Top Telemetry Header & Route Segmented Switcher ──
+          column(
+            padding="14px 16px", border-radius=12, gap=10,
+            background-color="light-dark(#FFFFFF, #191D24)",
+            border-width=1, border-style="solid",
+            border-color="light-dark(#DFDDD4, #2A303C)"
+          ):
+            row(flex-wrap="wrap", align-items="center", justify-content="space-between", gap=10):
+              column(gap=2, flex="1 1 220px"):
+                row(align-items="center", gap=8):
+                  text("PackBench 3S", role="heading", aria-level=1, font-size=19, font-weight=700, testId="app-title")
+                  view(
+                    padding="2px 8px", border-radius=999,
+                    background-color=balanceBg
+                  ):
+                    text(balanceBadge, font-size=11, font-weight=700, color=balanceFg, testId="header-balance-badge")
+                text(
+                  `${selectedPack.name} · ${cellCount}S ${capacityMah} mAh ${cRating}C · ${selectedPack.connector} · ${selectedPack.cycles} ${selectedPack.cycles == 1 ? "cycle" : "cycles"}`,
+                  font-size=12, color="light-dark(#646870, #949CA8)",
+                  testId="active-pack-subtitle"
+                )
+
+              row(align-items="center", gap=10):
+                column(align-items="flex-end", gap=1):
+                  text(
+                    fmtVolts2(totalMv),
+                    font-size=26, font-weight=700,
+                    font-variant-numeric="tabular-nums",
+                    white-space="nowrap",
+                    aria-label=`Pack voltage ${fmtVolts2(totalMv)}`,
+                    testId="pack-total-volts"
+                  )
+                  text(
+                    `${packSoc}% SoC · Δ${deltaMv} mV`,
+                    font-size=12, font-weight=600,
+                    font-variant-numeric="tabular-nums",
+                    color="light-dark(#52565E, #A3ABB8)",
+                    testId="pack-soc-delta"
+                  )
+
+            row(role="radiogroup", aria-label="Workbench section", height=32, testId="nav-tabs"):
+              button(
+                role="radio", aria-checked=(activeTab == "bench"),
+                press=switchTab("bench"), flex=1, height=32,
+                -exact-menu="view", aria-keyshortcuts="Meta+1",
+                testId="tab-bench"
+              ):
+                text("Cell & Storage")
+              button(
+                role="radio", aria-checked=(activeTab == "load"),
+                press=switchTab("load"), flex=1, height=32,
+                -exact-menu="view", aria-keyshortcuts="Meta+2",
+                testId="tab-load"
+              ):
+                text("AEG Sag & Load")
+              button(
+                role="radio", aria-checked=(activeTab == "fleet"),
+                press=switchTab("fleet"), flex=1, height=32,
+                -exact-menu="view", aria-keyshortcuts="Meta+3",
+                testId="tab-fleet"
+              ):
+                text(`Pack Fleet (${allPacks.length})`)
+
+          // ── TAB 1: CELL & STORAGE WORKBENCH ──
+          if activeTab == "bench":
+            column(gap=14, testId="screen-bench"):
+              // Quick Preset & Pack Action Bar
+              row(flex-wrap="wrap", align-items="center", justify-content="space-between", gap=8):
+                row(flex-wrap="wrap", align-items="center", gap=6):
+                  row(role="radiogroup", aria-label="Series cell count", height=28, width="7.5rem"):
+                    button(role="radio", aria-checked=(cellCount == 3), press=setCells(3), flex=1, height=28, testId="cells-3s"):
+                      text("3S")
+                    button(role="radio", aria-checked=(cellCount == 2), press=setCells(2), flex=1, height=28, testId="cells-2s"):
+                      text("2S")
+                  button(
+                    press=applyPreset("storage"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                    background-color="light-dark(#E5E4DC, #242A34)", color="light-dark(#22252A, #E2E6EE)",
+                    display="flex", align-items="center", testId="preset-storage"
+                  ):
+                    text("Storage 3.80V", font-size=12, font-weight=600)
+                  button(
+                    press=applyPreset("full"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                    background-color="light-dark(#E5E4DC, #242A34)", color="light-dark(#22252A, #E2E6EE)",
+                    display="flex", align-items="center", testId="preset-full"
+                  ):
+                    text("Full 4.20V", font-size=12, font-weight=600)
+                  button(
+                    press=applyPreset("postgame"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                    background-color="light-dark(#E5E4DC, #242A34)", color="light-dark(#22252A, #E2E6EE)",
+                    display="flex", align-items="center", testId="preset-postgame"
+                  ):
+                    text("Post-Game", font-size=12, font-weight=600)
+                  button(
+                    press=applyPreset("drift"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                    background-color="light-dark(#E5E4DC, #242A34)", color="light-dark(#22252A, #E2E6EE)",
+                    display="flex", align-items="center", testId="preset-drift"
+                  ):
+                    text("Sim Drift", font-size=12, font-weight=600)
+
+                row(align-items="center", gap=6):
+                  button(
+                    press=saveToSelectedPack, appearance="none", height=30, padding="0px 12px", border-radius=7,
+                    background-color="light-dark(#1F6FEB, #58A6FF)", color="light-dark(#FFFFFF, #090D16)",
+                    display="flex", align-items="center",
+                    -exact-menu="file", aria-keyshortcuts="Meta+S",
+                    testId="save-reading-btn"
+                  ):
+                    text("Save to Pack", font-size=12, font-weight=600)
+                  button(
+                    press=logCycleOnSelected, appearance="none", height=30, padding="0px 12px", border-radius=7,
+                    background-color="light-dark(#15803D, #4ADE80)", color="light-dark(#FFFFFF, #090D16)",
+                    display="flex", align-items="center",
+                    testId="log-cycle-btn"
+                  ):
+                    text("+1 Cycle", font-size=12, font-weight=600)
+
+              // Two-column responsive workbench: Per-Cell Sliders + Storage Calculator
+              row(flex-wrap="wrap", align-items="stretch", gap=14):
+                // Left Card: Per-Cell Millivolt Telemetry
+                column(
+                  flex="1 1 340px", min-width=0, padding="16px", border-radius=12, gap=12,
+                  background-color="light-dark(#FFFFFF, #191D24)",
+                  border-width=1, border-style="solid", border-color="light-dark(#DFDDD4, #2A303C)"
+                ):
+                  row(align-items="center", justify-content="space-between"):
+                    text("Per-Cell Checker Readings", role="heading", aria-level=2, font-size=15, font-weight=700)
+                    text(`Avg ${fmtVolts3(avgCellMv)}`, font-size=12, font-variant-numeric="tabular-nums", color="light-dark(#646870, #949CA8)")
+
+                  // Cell 1
+                  column(gap=5, padding="10px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)"):
+                    row(align-items="center", justify-content="space-between"):
+                      row(align-items="center", gap=6):
+                        text("Cell 1", font-size=13, font-weight=700)
+                        text(cellZoneLabel(c1Mv), font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(
+                        `${fmtVolts3(c1Mv)} · ${c1Soc}%`,
+                        font-size=13, font-weight=700, font-variant-numeric="tabular-nums",
+                        testId="cell-1-readout"
+                      )
+                    progress(value=cellBarRatio(c1Mv), width="100%", height=6, aria-label="Cell 1 charge bar")
+                    row(align-items="center", gap=8):
+                      button(
+                        press=nudgeCell(1, -10), appearance="none", width=42, height=24, border-radius=5,
+                        background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                        testId="c1-minus"
+                      ):
+                        text("-10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+                      input(type="range", min=2900, max=4250, bind=c1Mv, flex=1, aria-label="Cell 1 voltage mV", testId="c1-slider")
+                      button(
+                        press=nudgeCell(1, 10), appearance="none", width=42, height=24, border-radius=5,
+                        background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                        testId="c1-plus"
+                      ):
+                        text("+10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+
+                  // Cell 2
+                  column(gap=5, padding="10px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)"):
+                    row(align-items="center", justify-content="space-between"):
+                      row(align-items="center", gap=6):
+                        text("Cell 2", font-size=13, font-weight=700)
+                        text(cellZoneLabel(c2Mv), font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(
+                        `${fmtVolts3(c2Mv)} · ${c2Soc}%`,
+                        font-size=13, font-weight=700, font-variant-numeric="tabular-nums",
+                        testId="cell-2-readout"
+                      )
+                    progress(value=cellBarRatio(c2Mv), width="100%", height=6, aria-label="Cell 2 charge bar")
+                    row(align-items="center", gap=8):
+                      button(
+                        press=nudgeCell(2, -10), appearance="none", width=42, height=24, border-radius=5,
+                        background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                        testId="c2-minus"
+                      ):
+                        text("-10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+                      input(type="range", min=2900, max=4250, bind=c2Mv, flex=1, aria-label="Cell 2 voltage mV", testId="c2-slider")
+                      button(
+                        press=nudgeCell(2, 10), appearance="none", width=42, height=24, border-radius=5,
+                        background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                        testId="c2-plus"
+                      ):
+                        text("+10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+
+                  // Cell 3 (shown for 3S 11.1V packs)
+                  if cellCount == 3:
+                    column(gap=5, padding="10px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)", testId="cell-3-card"):
+                      row(align-items="center", justify-content="space-between"):
+                        row(align-items="center", gap=6):
+                          text("Cell 3", font-size=13, font-weight=700)
+                          text(cellZoneLabel(c3Mv), font-size=11, color="light-dark(#646870, #949CA8)")
+                        text(
+                          `${fmtVolts3(c3Mv)} · ${c3Soc}%`,
+                          font-size=13, font-weight=700, font-variant-numeric="tabular-nums",
+                          testId="cell-3-readout"
+                        )
+                      progress(value=cellBarRatio(c3Mv), width="100%", height=6, aria-label="Cell 3 charge bar")
+                      row(align-items="center", gap=8):
+                        button(
+                          press=nudgeCell(3, -10), appearance="none", width=42, height=24, border-radius=5,
+                          background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                          testId="c3-minus"
+                        ):
+                          text("-10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+                        input(type="range", min=2900, max=4250, bind=c3Mv, flex=1, aria-label="Cell 3 voltage mV", testId="c3-slider")
+                        button(
+                          press=nudgeCell(3, 10), appearance="none", width=42, height=24, border-radius=5,
+                          background-color="light-dark(#E5E4DC, #252B36)", display="flex", align-items="center", justify-content="center",
+                          testId="c3-plus"
+                        ):
+                          text("+10", font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+
+                  column(padding="10px 12px", border-radius=8, background-color=balanceBg, gap=3):
+                    text(`Cell Spread: Δ${deltaMv} mV (${balanceBadge})`, font-size=12, font-weight=700, font-variant-numeric="tabular-nums", color=balanceFg)
+                    text(balanceAdvice, font-size=12, color=balanceFg)
+
+                // Right Card: 3.80V Storage Charge / Discharge Planner
+                column(
+                  flex="1 1 320px", min-width=0, padding="16px", border-radius=12, gap=12,
+                  background-color="light-dark(#FFFFFF, #191D24)",
+                  border-width=1, border-style="solid", border-color="light-dark(#DFDDD4, #2A303C)"
+                ):
+                  row(align-items="center", justify-content="space-between"):
+                    text("Storage Target Calculator", role="heading", aria-level=2, font-size=15, font-weight=700)
+                    text(`${fmtVolts2(storageTargetMv)} (3.80V/c)`, font-size=12, font-weight=600, font-variant-numeric="tabular-nums", color="light-dark(#1F6FEB, #58A6FF)")
+
+                  column(
+                    padding="12px", border-radius=10, gap=6,
+                    background-color="light-dark(#F8F7F3, #13171D)"
+                  ):
+                    row(align-items="center", justify-content="space-between"):
+                      text(storageAction, font-size=13, font-weight=700, color="light-dark(#1F6FEB, #58A6FF)", testId="storage-action")
+                      text(
+                        storageMinutes == 0 ? "0 min" : `~${storageMinutes} min`,
+                        font-size=22, font-weight=700, font-variant-numeric="tabular-nums",
+                        aria-label=`Estimated storage time ${storageMinutes} ${storageMinutes == 1 ? "minute" : "minutes"}`,
+                        testId="storage-minutes"
+                      )
+                    progress(value=socRatio, width="100%", height=7, aria-label="Pack state of charge")
+                    row(justify-content="space-between"):
+                      text(`Delta: ${storageDeltaMah} mAh`, font-size=12, font-variant-numeric="tabular-nums", color="light-dark(#52565E, #9CA3AF)")
+                      text(`Energy: ${storedWh} / ${totalWh} Wh`, font-size=12, font-variant-numeric="tabular-nums", color="light-dark(#52565E, #9CA3AF)")
+
+                  // Pack Capacity & Balance Charger Current Sliders
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("Pack Capacity", font-size=12, font-weight=600)
+                      text(`${capacityMah} mAh (1C = ${oneCAmps}A)`, font-size=12, font-variant-numeric="tabular-nums")
+                    input(type="range", min=600, max=3000, bind=capacityMah, width="100%", aria-label="Pack capacity in mAh", testId="capacity-slider")
+
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("Balance Charger Current", font-size=12, font-weight=600)
+                      text(`${(chargerMa / 1000).toFixed(2)}A (${chargerMa} mA)`, font-size=12, font-variant-numeric="tabular-nums")
+                    input(type="range", min=200, max=3000, bind=chargerMa, width="100%", aria-label="Charger current in mA", testId="charger-slider")
+
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("Measured Cell IR", font-size=12, font-weight=600)
+                      text(`${irMohm} mΩ / cell`, font-size=12, font-variant-numeric="tabular-nums")
+                    input(type="range", min=4, max=55, bind=irMohm, width="100%", aria-label="Internal resistance mOhm", testId="ir-slider")
+
+                  column(padding="10px 12px", border-radius=8, background-color="light-dark(#F3F2EC, #13171D)", gap=3):
+                    text("Bench Export Line (TypeScript Source)", font-size=11, font-weight=700, color="light-dark(#646870, #949CA8)")
+                    text(exportLineText, font-size=11, font-variant-numeric="tabular-nums", color="light-dark(#2C3038, #CBD5E1)", testId="bench-export-line")
+
+          // ── TAB 2: AEG MOTOR & MOSFET VOLTAGE-SAG SIMULATOR ──
+          if activeTab == "load":
+            column(gap=14, testId="screen-load"):
+              row(flex-wrap="wrap", align-items="stretch", gap=14):
+                column(
+                  flex="1 1 340px", min-width=0, padding="16px", border-radius=12, gap=12,
+                  background-color="light-dark(#FFFFFF, #191D24)",
+                  border-width=1, border-style="solid", border-color="light-dark(#DFDDD4, #2A303C)"
+                ):
+                  row(align-items="center", justify-content="space-between"):
+                    text("AEG Trigger-Pull Load Profile", role="heading", aria-level=2, font-size=15, font-weight=700)
+                    view(padding="2px 8px", border-radius=999, background-color=mosfetBg):
+                      text(mosfetBadge, font-size=11, font-weight=700, color=mosfetFg, testId="mosfet-badge")
+
+                  row(flex-wrap="wrap", gap=6):
+                    button(
+                      press=setBuildPreset("ssg"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                      background-color="light-dark(#E5E4DC, #242A34)", display="flex", align-items="center", testId="aeg-ssg"
+                    ):
+                      text("Stock 18:1 (22A)", font-size=12, font-weight=600)
+                    button(
+                      press=setBuildPreset("ht"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                      background-color="light-dark(#E5E4DC, #242A34)", display="flex", align-items="center", testId="aeg-ht"
+                    ):
+                      text("13:1 Torque (32A)", font-size=12, font-weight=600)
+                    button(
+                      press=setBuildPreset("dsg"), appearance="none", height=28, padding="0px 10px", border-radius=7,
+                      background-color="light-dark(#E5E4DC, #242A34)", display="flex", align-items="center", testId="aeg-dsg"
+                    ):
+                      text("DSG / Brushless (46A)", font-size=12, font-weight=600)
+
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("AEG Semi/Burst Current Draw", font-size=12, font-weight=600)
+                      text(`${aegDrawAmps}A`, font-size=13, font-weight=700, font-variant-numeric="tabular-nums", testId="aeg-draw-readout")
+                    input(type="range", min=10, max=65, bind=aegDrawAmps, width="100%", aria-label="AEG current draw amps", testId="aeg-draw-slider")
+
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("Pack Continuous C-Rating", font-size=12, font-weight=600)
+                      text(`${cRating}C (${contLimitAmps.toFixed(1)}A cont / ${burstLimitAmps}A burst)`, font-size=12, font-variant-numeric="tabular-nums")
+                    input(type="range", min=15, max=65, bind=cRating, width="100%", aria-label="Pack C rating", testId="c-rating-slider")
+
+                  column(gap=4):
+                    row(justify-content="space-between"):
+                      text("Internal Resistance per Cell", font-size=12, font-weight=600)
+                      text(`${irMohm} mΩ (${cellCount * irMohm} mΩ total)`, font-size=12, font-variant-numeric="tabular-nums")
+                    input(type="range", min=4, max=55, bind=irMohm, width="100%", aria-label="Cell internal resistance", testId="load-ir-slider")
+
+                column(
+                  flex="1 1 320px", min-width=0, padding="16px", border-radius=12, gap=12,
+                  background-color="light-dark(#FFFFFF, #191D24)",
+                  border-width=1, border-style="solid", border-color="light-dark(#DFDDD4, #2A303C)"
+                ):
+                  text("Loaded Voltage & Shot Budget", role="heading", aria-level=2, font-size=15, font-weight=700)
+
+                  row(flex-wrap="wrap", gap=10):
+                    column(flex="1 1 130px", padding="12px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)", gap=2):
+                      text("Loaded Pack V", font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(fmtVolts2(loadedPackMv), font-size=22, font-weight=700, font-variant-numeric="tabular-nums", aria-label=`Loaded pack voltage ${fmtVolts2(loadedPackMv)}`, testId="loaded-pack-volts")
+                      text(`Drop: -${fmtVolts2(sagDropMv)}`, font-size=11, font-variant-numeric="tabular-nums", color="light-dark(#B45309, #FBBF24)")
+
+                    column(flex="1 1 130px", padding="12px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)", gap=2):
+                      text("Weakest Cell @ Load", font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(fmtVolts2(loadedWeakCellMv), font-size=22, font-weight=700, font-variant-numeric="tabular-nums", aria-label=`Weakest loaded cell ${fmtVolts2(loadedWeakCellMv)}`, testId="loaded-weak-cell")
+                      text("MOSFET LVC floor: 3.20V", font-size=11, color="light-dark(#646870, #949CA8)")
+
+                  row(flex-wrap="wrap", gap=10):
+                    column(flex="1 1 130px", padding="12px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)", gap=2):
+                      text("Est. Shots Left", font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(`~${estSemiShots}`, font-size=22, font-weight=700, font-variant-numeric="tabular-nums", aria-label=`Estimated ${estSemiShots} ${estSemiShots == 1 ? "shot" : "shots"} remaining`, testId="est-shots")
+                      text("To 20% SoC reserve", font-size=11, color="light-dark(#646870, #949CA8)")
+
+                    column(flex="1 1 130px", padding="12px", border-radius=9, background-color="light-dark(#F8F7F3, #13171D)", gap=2):
+                      text("Cont. Amp Headroom", font-size=11, color="light-dark(#646870, #949CA8)")
+                      text(`${headroomPct}%`, font-size=22, font-weight=700, font-variant-numeric="tabular-nums", aria-label=`Continuous amp headroom ${headroomPct} percent`, testId="amp-headroom")
+                      text(`${contLimitAmps.toFixed(1)}A rated`, font-size=11, font-variant-numeric="tabular-nums", color="light-dark(#646870, #949CA8)")
+
+                  column(padding="10px 12px", border-radius=8, background-color=mosfetBg, gap=3):
+                    text(`Gate Titan / Perun Check: ${mosfetBadge}`, font-size=12, font-weight=700, color=mosfetFg)
+                    text(mosfetAdvice, font-size=12, color=mosfetFg)
+
+          // ── TAB 3: PERSISTED PACK FLEET LOGBOOK ──
+          if activeTab == "fleet":
+            column(gap=14, testId="screen-fleet"):
+              // Fleet Summary Metrics + Search
+              row(flex-wrap="wrap", align-items="center", justify-content="space-between", gap=10):
+                row(gap=12, align-items="center"):
+                  text(`${allPacks.length} ${allPacks.length == 1 ? "pack" : "packs"} tracked`, font-size=13, font-weight=700)
+                  text(`${storageReadyTotal} at storage`, font-size=12, color="light-dark(#15803D, #86EFAC)")
+                  text(`${attentionTotal} need attention`, font-size=12, color="light-dark(#B45309, #FCD34D)")
+                input(
+                  type="search", value=fleetQuery, input=setFleetQuery,
+                  placeholder="Filter by pack name, XT30, Deans-T…",
+                  aria-label="Filter battery packs",
+                  flex="1 1 260px", height=32, padding="0px 10px",
+                  border-radius=8, border-width=1, border-style="solid",
+                  border-color="light-dark(#D6D3C9, #2E3440)",
+                  background-color="light-dark(#FFFFFF, #191D24)",
+                  color="light-dark(#15181C, #F3F5F8)",
+                  font-size=13, testId="fleet-search"
+                )
+
+              // Pack Cards List
+              column(gap=8, testId="fleet-list"):
+                for p in visiblePacks key=p.id:
+                  row(
+                    flex-wrap="wrap", align-items="center", justify-content="space-between", gap=10,
+                    padding="12px 14px", border-radius=10,
+                    background-color=(p.id == selectedPack.id ? "light-dark(#EEF4FF, #1B2536)" : "light-dark(#FFFFFF, #191D24)"),
+                    border-width=1, border-style="solid",
+                    border-color=(p.id == selectedPack.id ? "light-dark(#2F81F7, #388BFD)" : "light-dark(#DFDDD4, #2A303C)"),
+                    testId=`pack-card-${p.id}`
+                  ):
+                    column(gap=3, flex="1 1 220px"):
+                      row(align-items="center", gap=8):
+                        text(p.name, font-size=14, font-weight=700)
+                        view(padding="2px 7px", border-radius=999, background-color=packBadgeBg(p)):
+                          text(packBadgeText(p), font-size=10, font-weight=700, font-variant-numeric="tabular-nums", color=packBadgeFg(p))
+                      text(
+                        `${p.cells}S · ${p.mah} mAh · ${p.cRating}C · ${p.connector} · ${p.irMohm} mΩ · ${p.cycles} ${p.cycles == 1 ? "cycle" : "cycles"}`,
+                        font-size=12, color="light-dark(#646870, #949CA8)"
+                      )
+
+                    row(align-items="center", gap=10):
+                      column(align-items="flex-end", gap=1):
+                        text(fmtVolts2(packSumMv(p)), font-size=16, font-weight=700, font-variant-numeric="tabular-nums")
+                        text(`Δ${packDeltaMv(p)} mV · ${packAvgSoc(p)}%`, font-size=11, font-variant-numeric="tabular-nums", color="light-dark(#646870, #949CA8)")
+                      button(
+                        press=selectPack(p.id), appearance="none", height=30, padding="0px 12px", border-radius=7,
+                        background-color="light-dark(#1F6FEB, #58A6FF)", color="light-dark(#FFFFFF, #090D16)",
+                        display="flex", align-items="center",
+                        testId=`load-pack-${p.id}`
+                      ):
+                        text("Load Bench", font-size=12, font-weight=600)
+                      if allPacks.length > 1:
+                        button(
+                          press=removePack(p.id), appearance="none", height=30, padding="0px 10px", border-radius=7,
+                          background-color="light-dark(#FEE2E2, #361A1E)", color="light-dark(#B91C1C, #FCA5A5)",
+                          display="flex", align-items="center",
+                          testId=`delete-pack-${p.id}`
+                        ):
+                          text("Remove", font-size=12, font-weight=600)
+
+              // Add New Pack Card
+              column(
+                padding="16px", border-radius=12, gap=10,
+                background-color="light-dark(#FFFFFF, #191D24)",
+                border-width=1, border-style="solid", border-color="light-dark(#DFDDD4, #2A303C)",
+                testId="add-pack-card"
+              ):
+                text("Register New Airsoft Pack", role="heading", aria-level=2, font-size=15, font-weight=700)
+                row(flex-wrap="wrap", align-items="center", gap=10):
+                  input(
+                    type="text", value=newPackName, input=setNewPackName, submit=addPackToFleet,
+                    placeholder="Pack label (e.g. Specna Stick #2)",
+                    aria-label="New pack label",
+                    flex="1 1 240px", height=32, padding="0px 10px",
+                    border-radius=7, border-width=1, border-style="solid",
+                    border-color="light-dark(#D6D3C9, #2E3440)",
+                    background-color="light-dark(#F8F7F3, #13171D)",
+                    color="light-dark(#15181C, #F3F5F8)",
+                    font-size=13, testId="new-pack-name"
+                  )
+                  row(role="radiogroup", aria-label="New pack cells", height=30, width="7rem"):
+                    button(role="radio", aria-checked=(newPackCells == 3), press=setNewPackCells(3), flex=1, height=30, testId="new-cells-3s"):
+                      text("3S")
+                    button(role="radio", aria-checked=(newPackCells == 2), press=setNewPackCells(2), flex=1, height=30, testId="new-cells-2s"):
+                      text("2S")
+                  row(role="radiogroup", aria-label="New pack connector", height=30, width="14.5rem"):
+                    for conn in ["Deans-T", "XT30", "XT60"] key=conn:
+                      button(role="radio", aria-checked=(newPackConnector == conn), press=setNewPackConnector(conn), flex=1, height=30, testId=`new-conn-${conn}`):
+                        text(conn)
+
+                row(flex-wrap="wrap", align-items="center", justify-content="space-between", gap=10):
+                  row(flex-wrap="wrap", gap=6, align-items="center"):
+                    text("Capacity:", font-size=12, color="light-dark(#646870, #949CA8)")
+                    for mahOpt in [1000, 1200, 1450, 2200] key=mahOpt:
+                      button(
+                        press=setNewPackMah(mahOpt), appearance="none", height=26, padding="0px 8px", border-radius=6,
+                        background-color=(newPackMah == mahOpt ? "light-dark(#1F6FEB, #58A6FF)" : "light-dark(#E5E4DC, #242A34)"),
+                        color=(newPackMah == mahOpt ? "light-dark(#FFFFFF, #090D16)" : "light-dark(#22252A, #E2E6EE)"),
+                        display="flex", align-items="center", testId=`new-mah-${mahOpt}`
+                      ):
+                        text(`${mahOpt}mAh`, font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+                    for cOpt in [20, 25, 30, 45] key=cOpt:
+                      button(
+                        press=setNewPackCRating(cOpt), appearance="none", height=26, padding="0px 8px", border-radius=6,
+                        background-color=(newPackCRating == cOpt ? "light-dark(#15803D, #4ADE80)" : "light-dark(#E5E4DC, #242A34)"),
+                        color=(newPackCRating == cOpt ? "light-dark(#FFFFFF, #090D16)" : "light-dark(#22252A, #E2E6EE)"),
+                        display="flex", align-items="center", testId=`new-c-${cOpt}`
+                      ):
+                        text(`${cOpt}C`, font-size=11, font-weight=600, font-variant-numeric="tabular-nums")
+
+                  button(
+                    press=addPackToFleet, appearance="none", height=32, padding="0px 14px", border-radius=7,
+                    background-color="light-dark(#1F6FEB, #58A6FF)", color="light-dark(#FFFFFF, #090D16)",
+                    display="flex", align-items="center",
+                    testId="add-pack-submit"
+                  ):
+                    text("+ Add Pack at 3.80V", font-size=12, font-weight=700)
+
+          // ── Footer Status Bar ──
+          row(
+            flex-wrap="wrap", align-items="center", justify-content="space-between", gap=8,
+            padding="8px 12px", border-radius=8,
+            background-color="light-dark(#EAE8E0, #161A20)"
+          ):
+            text(statusNote, font-size=12, color="light-dark(#444850, #A3ABB8)", testId="status-bar")
+            text(chemistryNoteText, font-size=11, font-variant-numeric="tabular-nums", color="light-dark(#646870, #7E8796)")
